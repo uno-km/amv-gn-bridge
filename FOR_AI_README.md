@@ -191,7 +191,9 @@ Verify MCP connectivity by sending an MCP `tools/call` for `get_gemini_status` o
 
 - **Models**: `"gemini-web"` (default), `"gemini-web-thinking"` (adds step-by-step analysis directive)
 - **Streaming**: `stream: true` (SSE `chat.completion.chunk` + `data: [DONE]`) or `stream: false` (JSON `chat.completion`)
-- **Attachments**: Pass base64 data URLs (`data:image/png;base64,...`) or local paths via `reference_images` or OpenAI `image_url` blocks.
+- **Attachments**: Pass base64 data URLs (`data:image/png;base64,...`) or local image paths via `reference_images` or OpenAI `image_url` blocks. Local paths are accepted only from non-browser clients (requests without an `Origin` header) and only for image extensions; malformed entries return HTTP 400 instead of being skipped.
+- **Browser-origin guard**: requests from origins other than this dashboard (`http://127.0.0.1:11501`, `http://localhost:11501`), `chrome-extension://`, or `AMV_GN_ALLOWED_ORIGINS` are rejected with 403, as are cross-site browser requests and non-loopback `Host` headers.
+- **Worker watchdog**: each image job is aborted after `timeout_sec + 150 s` (text: 150 s for page preparation, 20 s per DOM poll); the browser is reset and the pool fails over to the next account. Non-quota failures across all accounts return HTTP 502 (`pool_failure`), not 429.
 
 ### 3.2 Native Image Generation (`POST /v1/images/generations`)
 
@@ -250,6 +252,9 @@ Response (`200 OK`):
 | `POST` | `/api/accounts/{port}/verify` | Live headless verification of login status and `"Create images"` quota availability |
 | `POST` | `/api/accounts/verify` | Sequential verification of all accounts (1 browser at a time) |
 | `POST` | `/api/accounts/{port}/reset-cooldown` | Manually clear an account's cooldown |
+| `POST` | `/api/accounts/{port}/hold` | `{"holder": "beatcut-veed", "ttl_sec": 21600}` — exclude the account from scheduling, RAM-guard closing and purge while another app uses its browser (409 if busy/held by another holder) |
+| `DELETE` | `/api/accounts/{port}/hold?holder=...` | Release a hold |
+| `GET` | `/api/debug/tasks` | Diagnostic only (gateway started with `AMV_GN_DEBUG=1`; 404 otherwise): suspended stacks of all asyncio tasks. `/api/status` workers also report `stage` and `stage_age_sec`. |
 | `POST` | `/api/accounts/{port}/close` | Terminate browser process tree for one account |
 | `POST` | `/api/purge` | Terminate all idle browser process trees |
 | `GET` / `POST` | `/api/settings` | Inspect or update `mode` (`"hot"`/`"cold"`), `max_active_browsers`, `quota_cooldown_sec`, `min_gap_sec`, `standby_timeout_sec` |

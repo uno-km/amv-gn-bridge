@@ -172,7 +172,7 @@ def download_release_exe(
     progress_cb: Optional[Callable[[int, int], None]] = None,
     timeout: float = 180.0,
 ) -> Path:
-    """Download the release EXE asset and verify SHA-256 when a checksum asset is published."""
+    """Download the release EXE asset and verify it against the published SHA-256 checksum (required)."""
     if not rel.exe_url:
         raise UpdateError(f"릴리스 v{rel.version}에 {EXE_ASSET_NAME} 첨부 파일이 없습니다.")
 
@@ -217,7 +217,12 @@ def download_release_exe(
 
     expected_sha = _fetch_expected_sha256(rel.sha256_url)
     actual_sha = hasher.hexdigest().lower()
-    if expected_sha and actual_sha != expected_sha:
+    if not expected_sha:
+        dest_path.unlink(missing_ok=True)
+        raise UpdateError(
+            f"릴리스 v{rel.version}에 유효한 {SHA256_ASSET_NAME} 체크섬이 없어 업데이트를 중단했습니다 (검증 없는 실행 파일 교체 거부)."
+        )
+    if actual_sha != expected_sha:
         dest_path.unlink(missing_ok=True)
         raise UpdateError(f"SHA-256 체크섬 불일치 (expected={expected_sha[:12]}, actual={actual_sha[:12]}).")
 

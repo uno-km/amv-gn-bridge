@@ -76,6 +76,20 @@ class GeminiPolicyRefusalError(RuntimeError):
     """Content generation refused by Gemini policy."""
 
 
+class GeminiWorkerHang(RuntimeError):
+    """워커 작업이 전체 상한 시간을 넘어 강제 중단되었음을 나타낸다 (브라우저는 재시작 대상)."""
+
+
+# 생성 대기 시간(timeout_sec) 외에 기동·페이지 준비·다운로드에 허용하는 추가 시간
+WORKER_OVERHEAD_SEC = 150.0
+TEXT_PREP_BUDGET_SEC = 150.0
+EVAL_TIMEOUT_SEC = 20.0
+
+
+class GeminiPoolFailure(RuntimeError):
+    """모든 후보 계정이 한도/로그인 이외의 원인(셀렉터·타임아웃 등)으로 실패했음을 나타낸다."""
+
+
 class GeminiAllQuotaExhausted(GeminiQuotaError):
     """All configured Gemini accounts are currently in quota/login cooldown."""
 
@@ -126,6 +140,31 @@ def parse_reset_wait_sec(text: str, *, extra_buffer_sec: float = 180.0) -> Optio
     if target <= now_ts:
         target += 86400
     return max(60.0, (target - now_ts) + extra_buffer_sec)
+
+
+# Non-tab browser surfaces that Playwright may list as pages (Edge hubs such as edge://downloads-hub/).
+_BROWSER_UI_RE = re.compile(r"^(?:devtools://|(?:edge|chrome)://[\w-]*hub(?:[/?#]|$))", re.IGNORECASE)
+
+
+def _is_browser_ui_url(url: str) -> bool:
+    """Browser-internal surfaces (e.g. Edge's edge://downloads-hub/ opened after a download).
+
+    Playwright lists some of them as pages, but Page.close() on them never resolves, which
+    previously stalled the next request on the same account indefinitely.
+    """
+    return bool(_BROWSER_UI_RE.match(url or ""))
+
+
+async def _close_page_bounded(page: Any, timeout: float = 5.0) -> bool:
+    """Close a regular web page with an upper time bound. Browser UI pages are left alone."""
+    if page.is_closed() or _is_browser_ui_url(page.url):
+        return False
+    try:
+        await asyncio.wait_for(page.close(), timeout=timeout)
+        return True
+    except asyncio.TimeoutError:
+        print(f"[!] 탭 닫기 {timeout:.0f}초 초과 — 건너뜀: {(page.url or '')[:80]}")
+        return False
 
 
 def _is_login_url(url: str) -> bool:
@@ -515,6 +554,25 @@ class GeminiWorker:
         self._tab_request_count: int = 0
         self._needs_tab_recycle: bool = False
         self.tab_recycle_interval: int = TAB_RECYCLE_INTERVAL
+        # 외부 앱(예: BeatCut VEED 창)이 이 프로필 브라우저를 점유 중이면 스케줄링·RAM 정리·purge 대상에서 제외한다.
+        self.held_by: str = ""
+        self.held_until: float = 0.0
+        # 관측용: 현재 작업 단계와 진입 시각 (/api/status의 stage, stage_age_sec)
+        self.stage: str = "idle"
+        self.stage_at: float = 0.0
+
+    def _set_stage(self, stage: str) -> None:
+        self.stage = stage
+        self.stage_at = time.time()
+
+    def is_held(self, now: Optional[float] = None) -> bool:
+        t = time.time() if now is None else now
+        if self.held_by and self.held_until > t:
+            return True
+        if self.held_by:
+            self.held_by = ""
+            self.held_until = 0.0
+        return False
 
     # ── 한도·쿨다운 시:분:초 상태 관리 ────────────────────────────────────
 
@@ -788,10 +846,12 @@ class GeminiWorker:
         )
 
     async def connect(self, *, visible: bool = False) -> Page:
+        self._set_stage("connect:ensure_running")
         await self.ensure_running(visible=visible)
         if not self.playwright:
             self.playwright = await async_playwright().start()
         if not self.browser or not self.browser.is_connected():
+            self._set_stage("connect:connect_over_cdp")
             self.browser = await self.playwright.chromium.connect_over_cdp(self.cdp_url)
             self.context = self.browser.contexts[0] if self.browser.contexts else await self.browser.new_context()
 
@@ -799,6 +859,8 @@ class GeminiWorker:
         target_page = None
         for p in pages:
             url = (p.url or "").lower()
+            if _is_browser_ui_url(url):
+                continue
             if "gemini.google.com" in url or _is_login_url(url):
                 target_page = p
                 break
@@ -806,15 +868,15 @@ class GeminiWorker:
             target_page = await self.context.new_page()
             await target_page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(2.0)
-        elif len(pages) > 1:
-            for extra in pages:
-                if extra is target_page:
-                    continue
-                try:
-                    if not extra.is_closed():
-                        await extra.close()
-                except Exception:
-                    pass
+        else:
+            extras = [x for x in pages if x is not target_page and not _is_browser_ui_url(x.url)]
+            if extras:
+                self._set_stage(f"connect:close_extras({len(extras)})")
+                for extra in extras:
+                    try:
+                        await _close_page_bounded(extra)
+                    except Exception as exc:  # a page that vanished meanwhile is not an error for the caller
+                        print(f"[!] [{self.name}] 여분 탭 정리 경고: {type(exc).__name__}: {exc}")
 
         self.page = target_page
         return self.page
@@ -845,11 +907,10 @@ class GeminiWorker:
             if p is new_page:
                 continue
             try:
-                if not p.is_closed():
-                    await p.close()
+                if await _close_page_bounded(p):
                     closed_cnt += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[!] [{self.name}] 구 탭 정리 경고: {type(exc).__name__}: {exc}")
         self._tab_request_count = 0
         self._needs_tab_recycle = False
         print(f"[+] [{self.name}] [Recycle] 렌더러 탭 리사이클링 완료 ({reason}, 구 탭 {closed_cnt}개 정리)")
@@ -1098,13 +1159,14 @@ class GeminiWorker:
                     ctx = own_browser.contexts[0] if own_browser.contexts else await own_browser.new_context()
 
                 existing_pages = [p for p in ctx.pages if not p.is_closed()]
-                if not was_alive and existing_pages:
-                    probe_page = existing_pages[0]
-                    for extra in existing_pages[1:]:
+                web_pages = [pg for pg in existing_pages if not _is_browser_ui_url(pg.url)]
+                if not was_alive and web_pages:
+                    probe_page = web_pages[0]
+                    for extra in web_pages[1:]:
                         try:
-                            await extra.close()
-                        except Exception:
-                            pass
+                            await _close_page_bounded(extra)
+                        except Exception as exc:
+                            print(f"[!] [{self.name}] 여분 탭 정리 경고: {type(exc).__name__}: {exc}")
                 else:
                     probe_page = await ctx.new_page()
                     opened_new_probe = True
@@ -1185,8 +1247,10 @@ class GeminiWorker:
                 page = await self._recycle_tab(f"{self._tab_request_count}회 요청 주기 도달")
                 recycled = True
         if reset_chat and not recycled:
+            self._set_stage("prepare:goto")
             await page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=60000)
             await asyncio.sleep(2.2)
+        self._set_stage("prepare:signed_in_check")
 
         if _is_sorry_url(page.url):
             self.mark_login_required("Google 트래픽 확인(/sorry) 감지")
@@ -1196,6 +1260,7 @@ class GeminiWorker:
             self.mark_login_required("Google 로그인 풀림")
             raise GeminiLoginRequired(f"[{self.name}] Google 로그인이 필요합니다. GUI/대시보드에서 [계정 연결]을 진행하십시오.")
 
+        self._set_stage("prepare:wait_composer")
         if not await self._wait_for_signed_in_composer(page, timeout=COMPOSER_TIMEOUT_SEC, fail_fast_sorry=True):
             if _is_sorry_url(page.url):
                 self.mark_login_required("Google 트래픽 확인(/sorry) 감지")
@@ -1236,16 +1301,19 @@ class GeminiWorker:
             self.last_text = ""
             await self._respect_min_gap()
             try:
-                page = await self._prepare_page(reset_chat=reset_chat)
-                if file_paths:
-                    await self._attach_files(page, file_paths)
+                async def _prep_and_submit() -> Tuple[Page, int]:
+                    pg = await self._prepare_page(reset_chat=reset_chat)
+                    if file_paths:
+                        await self._attach_files(pg, file_paths)
+                    base = await pg.locator("model-response").count()
+                    comp = pg.locator(COMPOSER_SELECTOR).first
+                    await comp.click(timeout=15000)
+                    await pg.keyboard.insert_text(prompt)
+                    await asyncio.sleep(0.4)
+                    await pg.keyboard.press("Enter")
+                    return pg, base
 
-                baseline_count = await page.locator("model-response").count()
-                composer = page.locator(COMPOSER_SELECTOR).first
-                await composer.click()
-                await page.keyboard.insert_text(prompt)
-                await asyncio.sleep(0.4)
-                await page.keyboard.press("Enter")
+                page, baseline_count = await self._run_with_watchdog(_prep_and_submit(), TEXT_PREP_BUDGET_SEC, "질의 준비")
 
                 emitted = ""
                 stable = 0
@@ -1253,7 +1321,7 @@ class GeminiWorker:
                 await asyncio.sleep(1.5)
 
                 while time.time() < deadline:
-                    state = await page.evaluate(
+                    state = await asyncio.wait_for(page.evaluate(
                         """(baseline) => {
                             const responses = Array.from(document.querySelectorAll('model-response'));
                             const stopBtn = document.querySelector('button[aria-label*="중지"], button[aria-label*="Stop"]');
@@ -1263,7 +1331,7 @@ class GeminiWorker:
                             return { text: (body.innerText || '').trim(), stopping: !!stopBtn, count: responses.length };
                         }""",
                         baseline_count,
-                    )
+                    ), timeout=EVAL_TIMEOUT_SEC)
                     txt = str(state.get("text") or "").strip()
                     stopping = bool(state.get("stopping"))
 
@@ -1307,7 +1375,57 @@ class GeminiWorker:
                     self._tab_request_count += 1
                     self._schedule_standby()
 
+    async def _force_reset_after_hang(self) -> None:
+        """응답하지 않는 CDP 세션을 버리고 브라우저 프로세스를 정리해 다음 요청이 새로 시작되게 한다."""
+        self._needs_tab_recycle = True
+        try:
+            await asyncio.wait_for(self._teardown_browser(force=True), timeout=30.0)
+        except (asyncio.TimeoutError, Exception) as exc:  # teardown itself hung or failed: hard reset below
+            print(f"[!] [{self.name}] 정상 정리 실패({type(exc).__name__}), 프로세스를 강제 종료합니다.")
+            self.kill_browser_process(force=True)
+            self.browser = None
+            self.context = None
+            self.page = None
+            self.playwright = None
+
+    async def _run_with_watchdog(self, coro: Any, budget_sec: float, label: str) -> Any:
+        """coro를 budget_sec 안에 끝내지 못하면 취소하고 브라우저를 재시작 대상으로 만든 뒤 GeminiWorkerHang을 던진다."""
+        task = asyncio.ensure_future(coro)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=budget_sec)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task in done:
+            return task.result()
+        task.cancel()
+        await asyncio.wait({task}, timeout=20.0)
+        await self._force_reset_after_hang()
+        raise GeminiWorkerHang(f"[{self.name}] {label} 작업이 상한 {budget_sec:.0f}초를 넘어 중단했습니다 (브라우저 재시작).")
+
     async def generate_image(
+        self,
+        prompt: str,
+        *,
+        file_paths: Optional[List[str]] = None,
+        reset_chat: bool = True,
+        timeout_sec: float = 240.0,
+        min_bytes: int = 50_000,
+    ) -> Dict[str, Any]:
+        """Gemini 웹 이미지 생성. 전체 작업에 상한(timeout_sec + WORKER_OVERHEAD_SEC)을 둔다."""
+        budget = max(30.0, float(timeout_sec)) + WORKER_OVERHEAD_SEC
+        try:
+            return await self._run_with_watchdog(
+                self._generate_image_impl(
+                    prompt, file_paths=file_paths, reset_chat=reset_chat, timeout_sec=timeout_sec, min_bytes=min_bytes
+                ),
+                budget,
+                "이미지 생성",
+            )
+        finally:
+            self._set_stage("idle")
+
+    async def _generate_image_impl(
         self,
         prompt: str,
         *,
@@ -1332,18 +1450,23 @@ class GeminiWorker:
             except Exception:
                 pass
 
+        self._set_stage("wait_lock")
         async with self._lock:
             if self.is_cooling_down():
                 raise GeminiQuotaError(f"[{self.name}] 쿨다운 상태입니다.")
             self._cancel_standby()
             self.last_text = ""
+            self._set_stage("min_gap")
             await self._respect_min_gap()
             try:
+                self._set_stage("prepare_page")
                 page = await self._prepare_page(reset_chat=reset_chat)
                 if file_paths:
+                    self._set_stage("attach_files")
                     await self._attach_files(page, file_paths)
 
                 # '업로드 및 도구' -> '이미지 만들기' 클릭 및 한도(aria-disabled) 즉시 판별 (UI 오버레이 지연 대비 3회 재시도)
+                self._set_stage("open_image_tool")
                 for menu_attempt in range(3):
                     try:
                         tools_btn = page.get_by_label(re.compile(r"업로드 및 도구|Upload|Tools", re.IGNORECASE)).first
@@ -1387,12 +1510,14 @@ class GeminiWorker:
                             pass
                         await asyncio.sleep(0.6)
 
+                self._set_stage("submit_prompt")
                 composer = page.locator(COMPOSER_SELECTOR).first
                 await composer.click()
                 await page.keyboard.insert_text(prompt)
                 await asyncio.sleep(0.4)
                 await page.keyboard.press("Enter")
 
+                self._set_stage("wait_result")
                 start = time.time()
                 deadline = start + max(30.0, float(timeout_sec))
                 ready = False
@@ -1427,6 +1552,7 @@ class GeminiWorker:
                 if not ready:
                     raise TimeoutError(f"[{self.name}] Gemini 이미지 생성 시간 초과({timeout_sec:.0f}초)")
 
+                self._set_stage("download")
                 raw_candidates: List[Tuple[bytes, str]] = []
                 # 1차: 원본 고화질 다운로드 버튼 클릭
                 dl_btn = page.locator("button[aria-label*='다운로드'], button[aria-label*='Download']").last
@@ -1511,6 +1637,7 @@ class GeminiWorker:
                     self._needs_tab_recycle = True
                 raise
             finally:
+                self._set_stage("finalize")
                 if self.mode == "cold":
                     await self._teardown_browser()
                 elif self.is_alive():
@@ -1536,6 +1663,11 @@ class GeminiWorker:
             "verify_detail": self.verify_detail,
             "mode": self.mode,
             "tab_requests": self._tab_request_count,
+            "held": self.is_held(),
+            "held_by": self.held_by,
+            "held_until": self.held_until,
+            "stage": self.stage,
+            "stage_age_sec": round(time.time() - self.stage_at, 1) if self.stage_at else 0.0,
             **q,
         }
 
@@ -1665,6 +1797,8 @@ class GeminiPool:
         worker = self.get_worker(port)
         if worker is None:
             raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        if worker.is_held():
+            raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중입니다. 점유 해제 후 다시 시도하십시오.")
         ok = await worker.open_login()
         self._push({"type": "accounts", "event": "login_done", "port": int(port), "ok": ok, "workers": self.list_accounts()})
         return ok
@@ -1673,6 +1807,8 @@ class GeminiPool:
         worker = self.get_worker(port)
         if worker is None:
             raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        if worker.is_held():
+            raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중입니다. 점유 해제 후 다시 시도하십시오.")
         res = await worker.verify_login()
         self._push({"type": "accounts", "event": "verified", "port": int(port), "workers": self.list_accounts()})
         return res
@@ -1681,11 +1817,40 @@ class GeminiPool:
         """한 번에 1개씩 순차 점검하여 RAM 16GB 폭주를 방지한다."""
         results = []
         for w in list(self.workers):
-            if w.is_busy():
+            if w.is_busy() or w.is_held():
                 results.append(w.brief())
                 continue
             results.append(await self.verify_account(w.port))
         return results
+
+    def hold_account(self, port: int, holder: str, ttl_sec: float) -> Dict[str, Any]:
+        """외부 앱이 이 계정의 브라우저를 사용하는 동안 Gemini 작업 배정과 브라우저 강제 종료에서 제외한다."""
+        worker = self.get_worker(port)
+        if worker is None:
+            raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        clean = (holder or "").strip()[:40]
+        if not clean:
+            raise ValueError("holder 값이 비어 있습니다.")
+        if worker.is_held() and worker.held_by != clean:
+            raise RuntimeError(f"계정 '{worker.name}'은 이미 '{worker.held_by}'가 점유 중입니다.")
+        if worker.is_busy():
+            raise RuntimeError(f"계정 '{worker.name}'이 현재 Gemini 작업 중이라 점유할 수 없습니다.")
+        worker.held_by = clean
+        worker.held_until = time.time() + max(30.0, min(float(ttl_sec), 24 * 3600.0))
+        worker._cancel_standby()
+        self._push({"type": "accounts", "event": "held", "port": int(port), "workers": self.list_accounts()})
+        return worker.brief()
+
+    def release_account(self, port: int, holder: Optional[str] = None) -> Dict[str, Any]:
+        worker = self.get_worker(port)
+        if worker is None:
+            raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        if holder and worker.held_by and worker.held_by != holder:
+            raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중이므로 '{holder}'가 해제할 수 없습니다.")
+        worker.held_by = ""
+        worker.held_until = 0.0
+        self._push({"type": "accounts", "event": "released", "port": int(port), "workers": self.list_accounts()})
+        return worker.brief()
 
     def clear_cooldown(self, port: int) -> Dict[str, Any]:
         worker = self.get_worker(port)
@@ -1706,7 +1871,7 @@ class GeminiPool:
     async def purge_all(self) -> int:
         closed = 0
         for w in list(self.workers):
-            if not w.is_busy():
+            if not w.is_busy() and not w.is_held():
                 await w.close(force=True)
                 closed += 1
         self._push({"type": "accounts", "event": "purged", "workers": self.list_accounts()})
@@ -1715,7 +1880,10 @@ class GeminiPool:
     async def _enforce_max_active_browsers(self, keep_port: int) -> None:
         """활성 브라우저 수를 max_active_browsers(기본 1) 이내로 유지해 RAM을 보호한다."""
         limit = max(1, int(self.max_active_browsers))
-        alive_others = [w for w in self.workers if w.port != keep_port and not w.is_busy() and w.is_alive()]
+        alive_others = [
+            w for w in self.workers
+            if w.port != keep_port and not w.is_busy() and not w.is_held() and w._launched_by_bridge and w.is_alive()
+        ]
         while len(alive_others) >= limit:
             victim = alive_others.pop(0)
             print(f"[*] [RAM Guard] 계정 전환 -> 유휴 브라우저 '{victim.name}(:{victim.port})' 정리")
@@ -1729,6 +1897,8 @@ class GeminiPool:
         avail: List[GeminiWorker] = []
         cooling: List[GeminiWorker] = []
         for w in self.workers:
+            if w.is_held(now):
+                continue
             if w.is_cooling_down(now):
                 cooling.append(w)
             else:
@@ -1792,7 +1962,18 @@ class GeminiPool:
                     pass
                 self.queued_count = max(0, self.queued_count - 1)
 
-    def _raise_all_exhausted(self, earliest: Optional[GeminiWorker], errors: List[str]) -> None:
+    def _raise_all_exhausted(
+        self, earliest: Optional[GeminiWorker], errors: List[str], generic_failures: int = 0
+    ) -> None:
+        if generic_failures > 0:
+            raise GeminiPoolFailure(
+                f"Gemini 계정 {generic_failures}개가 한도/로그인 이외의 원인으로 실패했습니다. 상세: {' | '.join(errors[-4:])}"
+            )
+        held = [w.name for w in self.workers if w.is_held()]
+        if not errors and held and earliest is None:
+            raise GeminiAllQuotaExhausted(
+                f"사용 가능한 Gemini 계정이 없습니다. 외부 점유 중인 계정: {', '.join(held)}"
+            )
         if earliest is not None:
             rem = earliest.cooldown_remaining_sec()
             until_str = datetime.fromtimestamp(earliest.cooldown_until).strftime("%H:%M:%S")
@@ -1817,6 +1998,7 @@ class GeminiPool:
         """가용 계정을 순회하며 이미지를 생성한다. 병렬 요청은 유휴 계정에 분산되며 한도 시 다음 계정으로 전환한다."""
         t0 = time.time()
         errors: List[str] = []
+        generic_failures = 0
         tried_ports: set[int] = set()
         first_worker = await self._acquire_next_worker(tried_ports)
         if first_worker is None:
@@ -1894,6 +2076,7 @@ class GeminiPool:
                     print(f"[*] [Failover] [{worker.name}] 불가({type(exc).__name__}) -> 다음 계정으로 자동 전환합니다.")
                 except Exception as exc:
                     errors.append(f"[{worker.name}] {type(exc).__name__}: {exc}")
+                    generic_failures += 1
                     self._rr_cursor += 1
                     telemetry_db.record_query(
                         prompt=prompt,
@@ -1914,8 +2097,7 @@ class GeminiPool:
 
             # 모든 후보 실패
             _, next_earliest = self._ordered_candidates()
-            self._raise_all_exhausted(next_earliest, errors)
-            raise RuntimeError(" | ".join(errors))
+            self._raise_all_exhausted(next_earliest, errors, generic_failures)
         finally:
             self.active_count = max(0, self.active_count - 1)
             if self.active_count == 0:
@@ -1935,6 +2117,7 @@ class GeminiPool:
     ) -> AsyncGenerator[str, None]:
         """가용 계정을 순회하며 텍스트 응답을 스트리밍한다. 병렬 요청은 유휴 계정에 분산된다."""
         errors: List[str] = []
+        generic_failures = 0
         tried_ports: set[int] = set()
         first_worker = await self._acquire_next_worker(tried_ports)
         if first_worker is None:
@@ -1993,6 +2176,7 @@ class GeminiPool:
                         raise  # 이미 일부 스트리밍을 클라이언트로 보낸 뒤라면 중복 출력 방지
                 except Exception as exc:
                     errors.append(f"[{worker.name}] {type(exc).__name__}: {exc}")
+                    generic_failures += 1
                     self._rr_cursor += 1
                     if collected:
                         raise
@@ -2001,7 +2185,7 @@ class GeminiPool:
                 worker = await self._acquire_next_worker(tried_ports)
 
             _, next_earliest = self._ordered_candidates()
-            self._raise_all_exhausted(next_earliest, errors)
+            self._raise_all_exhausted(next_earliest, errors, generic_failures)
         finally:
             self.active_count = max(0, self.active_count - 1)
             if self.active_count == 0:

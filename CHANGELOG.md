@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- Browser-origin guard: requests from foreign origins, cross-site browser requests and non-loopback `Host` headers are rejected (403). CORS is limited to the dashboard and browser extensions.
+- `reference_images`: local paths are accepted only from non-browser clients and only for image files; malformed data URIs return 400.
+- Self-update requires the published SHA-256 checksum; a release without it is refused.
+
+### Fixed
+- Consecutive image requests on the same account stalled indefinitely: after the original-size download, Edge exposes `edge://downloads-hub/` as a page and `Page.close()` on it never resolves. Browser hub/devtools surfaces are now skipped when trimming tabs, and every tab close is bounded to 5 s.
+- Worker watchdog: an image job is aborted after `timeout_sec + 150 s` and the browser is reset (a hung CDP call previously blocked the account indefinitely).
+- Pool failures that are not quota/login related are reported as `pool_failure` (502) instead of `quota_exhausted` (429).
+- RAM guard closes only browsers launched by the bridge; it no longer kills windows opened by other apps on the same profile.
+
+### Added
+- Worker `stage` / `stage_age_sec` in `/api/status`, and `GET /api/debug/tasks` (only with `AMV_GN_DEBUG=1`) for diagnosing stalled jobs.
+- Account holds: `POST/DELETE /api/accounts/{port}/hold` exclude an account from scheduling, RAM-guard closing, purge, verify and login while another app (BeatCut VEED) uses its browser.
+
 ## 1.0.1
 
 ### Added

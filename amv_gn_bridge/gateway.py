@@ -29,6 +29,7 @@ try:
         GeminiEngine,
         GeminiLoginRequired,
         GeminiPolicyRefusalError,
+        GeminiPoolFailure,
         GeminiQuotaError,
         event_bus,
     )
@@ -41,6 +42,7 @@ except (ImportError, ValueError):
         GeminiEngine,
         GeminiLoginRequired,
         GeminiPolicyRefusalError,
+        GeminiPoolFailure,
         GeminiQuotaError,
         event_bus,
     )
@@ -48,12 +50,50 @@ except (ImportError, ValueError):
     from amv_gn_bridge import updater
 
 app = FastAPI(title="amv-gn-bridge Gateway", version=__version__)
+
+# Browser access is limited to this gateway's own dashboard and the bundled browser extension.
+# Non-browser local clients (BeatCut backend, MCP server, CLI) send no Origin header and pass.
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_EXTRA_ORIGINS = [o.strip().rstrip("/").lower() for o in os.environ.get("AMV_GN_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+
+
+def _own_origins(port_hint: str) -> set:
+    return {f"http://127.0.0.1:{port_hint}", f"http://localhost:{port_hint}", *_EXTRA_ORIGINS}
+
+
+def _origin_allowed(origin: str, host_header: str) -> bool:
+    o = origin.rstrip("/").lower()
+    if o.startswith("chrome-extension://") or o.startswith("moz-extension://"):
+        return True
+    port = host_header.rsplit(":", 1)[1] if ":" in host_header and not host_header.endswith("]") else "11501"
+    return o in _own_origins(port)
+
+
+@app.middleware("http")
+async def _local_origin_guard(request: Request, call_next):
+    host_header = (request.headers.get("host") or "").strip().lower()
+    host_only = host_header.split("]", 1)[0] + "]" if host_header.startswith("[") else host_header.rsplit(":", 1)[0]
+    origin = (request.headers.get("origin") or "").strip()
+    reason = ""
+    if host_only and host_only not in _LOOPBACK_HOSTS:
+        reason = f"허용되지 않은 Host 헤더: {host_only}"
+    elif origin and (origin == "null" or not _origin_allowed(origin, host_header)):
+        reason = f"허용되지 않은 Origin: {origin}"
+    elif not origin and (request.headers.get("sec-fetch-site") or "").lower() == "cross-site":
+        reason = "교차 사이트 브라우저 요청은 허용되지 않습니다."
+    if reason:
+        return JSONResponse(status_code=403, content={"error": {"message": reason, "type": "origin_rejected"}})
+    request.state.browser_origin = bool(origin)
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["http://127.0.0.1:11501", "http://localhost:11501", *_EXTRA_ORIGINS],
+    allow_origin_regex=r"^(chrome|moz)-extension://.*$",
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Bridge-Source", "X-Client-App"],
 )
 
 engine = GeminiEngine()
@@ -89,6 +129,11 @@ class AccountCreateRequest(BaseModel):
     profile_dir: Optional[str] = None
     browser: Optional[str] = "edge"
     email: Optional[str] = ""
+
+
+class AccountHoldRequest(BaseModel):
+    holder: str
+    ttl_sec: float = 6 * 3600.0
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -128,25 +173,53 @@ def _extract_prompt_from_messages(messages: List[ChatMessage]) -> Tuple_prompt_a
 Tuple_prompt_and_imgs = tuple
 
 
-def _materialize_reference_images(refs: List[str], temp_dir: Path) -> List[str]:
+class ReferenceImageError(ValueError):
+    """A reference image entry was malformed or not permitted for this caller."""
+
+
+_REF_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+
+
+def _materialize_reference_images(refs: List[str], temp_dir: Path, *, allow_local_paths: bool) -> List[str]:
+    """Turn reference entries into files for upload. Every entry must resolve or the request fails.
+
+    Local filesystem paths are accepted only from non-browser callers (no Origin header), and
+    only for image files, so a web page can never make the bridge attach arbitrary local files.
+    """
     out: List[str] = []
     for idx, item in enumerate(refs or []):
-        if not item:
+        s = str(item or "").strip()
+        if not s:
             continue
-        s = str(item).strip()
         if s.startswith("data:image/"):
-            header, _, b64 = s.partition(",")
+            header, sep, b64 = s.partition(",")
+            if not sep or ";base64" not in header:
+                raise ReferenceImageError(f"reference #{idx + 1}: data URI 형식 오류")
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except Exception as exc:
+                raise ReferenceImageError(f"reference #{idx + 1}: base64 디코딩 실패 ({exc})") from exc
             ext = ".png"
             if "jpeg" in header or "jpg" in header:
                 ext = ".jpg"
             elif "webp" in header:
                 ext = ".webp"
             target = temp_dir / f"ref_{idx}{ext}"
-            target.write_bytes(base64.b64decode(b64))
+            target.write_bytes(raw)
             out.append(str(target))
-        elif os.path.isfile(s):
-            out.append(s)
+            continue
+        if not allow_local_paths:
+            raise ReferenceImageError(f"reference #{idx + 1}: 브라우저 요청에서는 data:image URI만 허용됩니다.")
+        if not os.path.isfile(s):
+            raise ReferenceImageError(f"reference #{idx + 1}: 파일을 찾을 수 없습니다: {s[:120]}")
+        if Path(s).suffix.lower() not in _REF_IMAGE_EXTS:
+            raise ReferenceImageError(f"reference #{idx + 1}: 이미지 확장자만 허용됩니다: {Path(s).name}")
+        out.append(s)
     return out
+
+
+def _allow_local_paths(request: Request) -> bool:
+    return not bool(getattr(request.state, "browser_origin", False))
 
 
 def _client_meta(request: Request) -> Dict[str, str]:
@@ -203,6 +276,21 @@ async def api_status():
         "workers": workers,
         "stats": summary,
     }
+
+
+@app.get("/api/debug/tasks")
+async def api_debug_tasks():
+    """Diagnostic only (AMV_GN_DEBUG=1): suspended stacks of all asyncio tasks, to locate hung awaits."""
+    if os.environ.get("AMV_GN_DEBUG") != "1":
+        raise HTTPException(status_code=404, detail="Not Found")
+    import io as _io
+
+    out = []
+    for t in asyncio.all_tasks():
+        buf = _io.StringIO()
+        t.print_stack(limit=25, file=buf)
+        out.append({"name": t.get_name(), "stack": buf.getvalue()})
+    return {"tasks": out}
 
 
 @app.get("/api/stats")
@@ -312,6 +400,8 @@ async def api_verify_one(port: int):
         return {"ok": res.get("login_state") == "ok" and not res.get("cooling_down"), "account": res}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.post("/api/accounts/{port}/login", status_code=202)
@@ -321,6 +411,8 @@ async def api_login_account(port: int):
         raise HTTPException(status_code=404, detail=f"등록되지 않은 포트입니다: {port}")
     if worker.is_busy():
         raise HTTPException(status_code=409, detail=f"계정 '{worker.name}'이 현재 작업 중입니다.")
+    if worker.is_held():
+        raise HTTPException(status_code=409, detail=f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중입니다.")
     asyncio.create_task(engine.open_login(port))
     return {"ok": True, "port": port}
 
@@ -332,6 +424,28 @@ async def api_close_account(port: int):
         return {"ok": True, "account": res}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/accounts/{port}/hold")
+async def api_hold_account(port: int, body: AccountHoldRequest):
+    try:
+        return {"ok": True, "account": engine.hold_account(port, body.holder, body.ttl_sec)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.delete("/api/accounts/{port}/hold")
+async def api_release_account(port: int, holder: Optional[str] = None):
+    try:
+        return {"ok": True, "account": engine.release_account(port, holder)}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 @app.post("/api/accounts/{port}/reset-cooldown")
@@ -362,12 +476,13 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
     all_refs = list(body.reference_images or []) + inline_imgs
     req_id = f"chatcmpl-{uuid.uuid4().hex[:16]}"
     created = int(time.time())
+    allow_local = _allow_local_paths(request)
 
     if body.stream:
         async def _gen():
             with tempfile.TemporaryDirectory(prefix="amv_gn_ref_") as td:
-                ref_paths = _materialize_reference_images(all_refs, Path(td))
                 try:
+                    ref_paths = _materialize_reference_images(all_refs, Path(td), allow_local_paths=allow_local)
                     async for delta in engine.stream_query(
                         prompt,
                         reset_chat=body.reset_chat,
@@ -402,8 +517,8 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
         return StreamingResponse(_gen(), media_type="text/event-stream")
 
     with tempfile.TemporaryDirectory(prefix="amv_gn_ref_") as td:
-        ref_paths = _materialize_reference_images(all_refs, Path(td))
         try:
+            ref_paths = _materialize_reference_images(all_refs, Path(td), allow_local_paths=allow_local)
             text = await engine.query(
                 prompt,
                 file_paths=ref_paths,
@@ -429,6 +544,10 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
             return JSONResponse(status_code=401, content={"error": {"message": str(exc), "type": "login_required"}})
         except GeminiPolicyRefusalError as exc:
             return JSONResponse(status_code=422, content={"error": {"message": str(exc), "type": "policy_refusal"}})
+        except ReferenceImageError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc), "type": "invalid_reference"}})
+        except GeminiPoolFailure as exc:
+            return JSONResponse(status_code=502, content={"error": {"message": str(exc), "type": "pool_failure"}})
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc), "type": type(exc).__name__}})
 
@@ -437,8 +556,10 @@ async def chat_completions(body: ChatCompletionRequest, request: Request):
 async def image_generations(body: ImageGenerationRequest, request: Request):
     meta = _client_meta(request)
     with tempfile.TemporaryDirectory(prefix="amv_gn_img_") as td:
-        ref_paths = _materialize_reference_images(body.reference_images, Path(td))
         try:
+            ref_paths = _materialize_reference_images(
+                body.reference_images, Path(td), allow_local_paths=_allow_local_paths(request)
+            )
             res = await engine.generate_image(
                 body.prompt,
                 file_paths=ref_paths,
@@ -462,6 +583,10 @@ async def image_generations(body: ImageGenerationRequest, request: Request):
             return JSONResponse(status_code=401, content={"error": {"message": str(exc), "type": "login_required"}})
         except GeminiPolicyRefusalError as exc:
             return JSONResponse(status_code=422, content={"error": {"message": str(exc), "type": "policy_refusal"}})
+        except ReferenceImageError as exc:
+            return JSONResponse(status_code=400, content={"error": {"message": str(exc), "type": "invalid_reference"}})
+        except GeminiPoolFailure as exc:
+            return JSONResponse(status_code=502, content={"error": {"message": str(exc), "type": "pool_failure"}})
         except Exception as exc:
             return JSONResponse(status_code=500, content={"error": {"message": str(exc), "type": type(exc).__name__}})
 
