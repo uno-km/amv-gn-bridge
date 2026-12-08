@@ -156,18 +156,21 @@ def main():
     parser.add_argument("--version", action="version", version=f"amv-gn-bridge {__version__}")
     sub = parser.add_subparsers(dest="command")
 
+    from amv_hub import service_port
+    _default_port = service_port("gemini", 11501)
+
     p_gui = sub.add_parser("gui", help="Launch native desktop GUI + gateway")
-    p_gui.add_argument("--port", type=int, default=11501)
+    p_gui.add_argument("--port", type=int, default=_default_port)
     p_gui.set_defaults(func=cmd_gui)
 
     p_gw = sub.add_parser("gateway", help="Run REST API gateway only")
     p_gw.add_argument("--host", default="127.0.0.1")
-    p_gw.add_argument("--port", type=int, default=11501)
+    p_gw.add_argument("--port", type=int, default=_default_port)
     p_gw.set_defaults(func=cmd_gateway)
 
     p_dash = sub.add_parser("dashboard", help="Run gateway and open web dashboard")
     p_dash.add_argument("--host", default="127.0.0.1")
-    p_dash.add_argument("--port", type=int, default=11501)
+    p_dash.add_argument("--port", type=int, default=_default_port)
     p_dash.set_defaults(func=cmd_dashboard)
 
     p_mcp = sub.add_parser("mcp", aliases=["serve"], help="Run FastMCP stdio server")

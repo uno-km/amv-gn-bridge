@@ -22,12 +22,14 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from urllib.parse import quote, urlsplit
 
 try:
     from .telemetry_db import telemetry_db
@@ -377,16 +379,38 @@ async def _extract_gemini_identity(page: Page, profile_dir: str = "") -> str:
     return _extract_profile_account_hint(profile_dir)
 
 
+class StateFileError(RuntimeError):
+    """An existing state file could not be read. Callers must not overwrite it."""
+
+
+_STATE_FILE_LOCK = threading.RLock()
+
+
+def _load_json_file(path: str, label: str, *, attempts: int = 5) -> Any:
+    """Read an existing JSON file, retrying transient OS errors. Never substitutes empty data for a failed read.
+
+    2026-11-29: one transient read error (Errno 22, while Windows was short of virtual memory) was treated as an empty
+    file and the next write erased the stored identity of 20 accounts.
+    """
+    last: Optional[Exception] = None
+    for i in range(attempts):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError) as exc:
+            last = exc
+            if i + 1 < attempts:
+                time.sleep(0.2)
+    raise StateFileError(f"AMU_ERR_STATE_FILE: {label} 읽기 실패 ({path}): {type(last).__name__}: {last}") from last
+
+
 def _read_json_dict(path: str, label: str) -> Dict[str, Any]:
     if not os.path.isfile(path):
         return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as exc:
-        print(f"[!] {label} 읽기 실패: {exc}")
-        return {}
-    return data if isinstance(data, dict) else {}
+    data = _load_json_file(path, label)
+    if not isinstance(data, dict):
+        raise StateFileError(f"AMU_ERR_STATE_FILE: {label} 형식 오류 ({path}): {type(data).__name__}")
+    return data
 
 
 def _write_json_dict(path: str, data: Dict[str, Any]) -> None:
@@ -403,9 +427,15 @@ def _read_login_states() -> Dict[str, str]:
 
 
 def _write_login_state(port: int, state: str) -> None:
-    states = _read_login_states()
-    states[str(port)] = state
-    _write_json_dict(LOGIN_STATE_PATH, states)
+    with _STATE_FILE_LOCK:
+        try:
+            states = _read_login_states()
+        except StateFileError as exc:
+            # The in-memory state stays valid; overwriting an unreadable file would erase the other accounts.
+            print(f"[!] 포트 {port} 로그인 상태를 저장하지 않았습니다 (기존 파일 보존): {exc}", file=sys.stderr)
+            return
+        states[str(port)] = state
+        _write_json_dict(LOGIN_STATE_PATH, states)
 
 
 def _read_account_meta() -> Dict[str, Dict[str, Any]]:
@@ -414,11 +444,16 @@ def _read_account_meta() -> Dict[str, Dict[str, Any]]:
 
 
 def _write_account_meta(port: int, patch: Dict[str, Any]) -> None:
-    meta = _read_account_meta()
-    cur = dict(meta.get(str(port), {}))
-    cur.update(patch)
-    meta[str(port)] = cur
-    _write_json_dict(ACCOUNT_META_PATH, meta)
+    with _STATE_FILE_LOCK:
+        try:
+            meta = _read_account_meta()
+        except StateFileError as exc:
+            print(f"[!] 포트 {port} 계정 정보를 저장하지 않았습니다 (기존 파일 보존): {exc}", file=sys.stderr)
+            return
+        cur = dict(meta.get(str(port), {}))
+        cur.update(patch)
+        meta[str(port)] = cur
+        _write_json_dict(ACCOUNT_META_PATH, meta)
 
 
 def _is_port_in_use(port: int) -> bool:
@@ -448,13 +483,15 @@ def _save_accounts(accounts: List[Dict[str, Any]]) -> float:
 def _load_accounts() -> List[Dict[str, Any]]:
     """계정 목록 로드. 최초 실행 시 기존 gemini_web_accounts.json(5개 프로필)이 있으면 자동 임포트한다."""
     if os.path.isfile(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            if isinstance(loaded, list) and len(loaded) > 0:
-                return loaded
-        except Exception as exc:
-            print(f"[!] accounts.json 읽기 실패, 기본값으로 재생성합니다: {exc}")
+        loaded = _load_json_file(CONFIG_PATH, "accounts.json")
+        if not isinstance(loaded, list):
+            raise StateFileError(f"AMU_ERR_STATE_FILE: accounts.json 형식 오류 ({CONFIG_PATH}): {type(loaded).__name__}")
+        if len(loaded) > 0:
+            from amv_hub import resolve_profile_dir
+            for item in loaded:
+                if isinstance(item, dict) and item.get("profile_dir"):
+                    item["profile_dir"] = resolve_profile_dir(str(item["profile_dir"]), base_dir=CONFIG_DIR)
+            return loaded
 
     # 기존 AMV-COMPANY에 로그인된 gemini_web_accounts.json이 있으면 자동 이식
     if LEGACY_GEMINI_ACCOUNTS_PATH and os.path.isfile(LEGACY_GEMINI_ACCOUNTS_PATH):
@@ -554,9 +591,10 @@ class GeminiWorker:
         self._tab_request_count: int = 0
         self._needs_tab_recycle: bool = False
         self.tab_recycle_interval: int = TAB_RECYCLE_INTERVAL
-        # 외부 앱(예: BeatCut VEED 창)이 이 프로필 브라우저를 점유 중이면 스케줄링·RAM 정리·purge 대상에서 제외한다.
+        # 외부 앱(예: BeatCut VEED/Grok/Dola/GPT)이 이 프로필 브라우저를 점유 중이면 스케줄링·RAM 정리·purge 대상에서 제외한다.
         self.held_by: str = ""
         self.held_until: float = 0.0
+        self.leases: Dict[str, Dict[str, Any]] = {}
         # 관측용: 현재 작업 단계와 진입 시각 (/api/status의 stage, stage_age_sec)
         self.stage: str = "idle"
         self.stage_at: float = 0.0
@@ -565,14 +603,32 @@ class GeminiWorker:
         self.stage = stage
         self.stage_at = time.time()
 
+    def _sync_hold_summary(self, now: Optional[float] = None) -> None:
+        t = time.time() if now is None else now
+        # Single-holder tests mutate worker.held_until directly: keep leases consistent when <=1 holder.
+        if len(self.leases) == 1 and self.held_by in self.leases and self.held_until <= t:
+            self.leases.clear()
+        self.leases = {h: info for h, info in self.leases.items() if float(info.get("until") or 0.0) > t}
+        if self.leases:
+            excl = next((h for h, info in self.leases.items() if info.get("exclusive")), None)
+            self.held_by = excl or ", ".join(self.leases.keys())
+            self.held_until = max(float(info["until"]) for info in self.leases.values())
+        else:
+            if not (self.held_by and self.held_until > t):
+                self.held_by = ""
+                self.held_until = 0.0
+
+    def leases_snapshot(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        self._sync_hold_summary(now)
+        return [
+            {"holder": h, "until": float(info["until"]), "exclusive": bool(info.get("exclusive")), "url": str(info.get("url") or "")}
+            for h, info in self.leases.items()
+        ]
+
     def is_held(self, now: Optional[float] = None) -> bool:
         t = time.time() if now is None else now
-        if self.held_by and self.held_until > t:
-            return True
-        if self.held_by:
-            self.held_by = ""
-            self.held_until = 0.0
-        return False
+        self._sync_hold_summary(t)
+        return bool(self.held_by and self.held_until > t)
 
     # ── 한도·쿨다운 시:분:초 상태 관리 ────────────────────────────────────
 
@@ -780,16 +836,19 @@ class GeminiWorker:
     def is_busy(self) -> bool:
         return self._lock.locked() or self.verifying or self._pending_count > 0
 
-    async def ensure_running(self, visible: bool = False) -> bool:
+    async def ensure_running(self, visible: bool = False, start_url: str = GEMINI_URL) -> bool:
         if self.is_alive():
             if self._browser_pid is None:
                 self._launched_by_bridge = False
             return True
 
+        parsed = urlsplit(start_url or GEMINI_URL)
+        launch_url = start_url if parsed.scheme in ("http", "https") else GEMINI_URL
+
         if isinstance(self._browser_pid, int) and self._browser_pid > 0:
             self.kill_browser_process(force=True)
 
-        print(f"[!] [{self.name}] 포트 {self.port} Gemini 브라우저 기동 중...")
+        print(f"[!] [{self.name}] 포트 {self.port} 브라우저 기동 중... ({launch_url})")
         os.makedirs(self.profile_dir, exist_ok=True)
         _sanitize_profile_exit_type(self.profile_dir)
         _prune_stale_session_files(self.profile_dir)
@@ -821,7 +880,7 @@ class GeminiWorker:
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             si.wShowWindow = 1
             popen_kwargs["startupinfo"] = si
-        proc = subprocess.Popen(args + [GEMINI_URL], **popen_kwargs)
+        proc = subprocess.Popen(args + [launch_url], **popen_kwargs)
         raw_pid = getattr(proc, "pid", None)
         self._browser_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
         self._launched_by_bridge = True
@@ -1198,7 +1257,9 @@ class GeminiWorker:
                 return self.brief()
             except Exception as exc:
                 print(f"[!] [{self.name}] 계정 라이브 점검 실패: {type(exc).__name__}: {exc}")
-                self._set_login_state("required")
+                # A failed probe (e.g. CDP ECONNREFUSED while the profile's previous browser is still exiting)
+                # proves nothing about the Google session: report "unknown", not "required" (observed 2026-11-29 on :9350).
+                self._set_login_state("unknown")
                 self._persist_meta(detail=f"probe_error:{type(exc).__name__}", verified_at=time.time())
                 return self.brief()
             finally:
@@ -1273,12 +1334,22 @@ class GeminiWorker:
         valid = [str(Path(f).resolve()) for f in file_paths if os.path.isfile(f)]
         if not valid:
             return
+        for dismiss_re in (r"^\s*(확인|Got it|닫기|나중에|No thanks)\s*$",):
+            try:
+                dismiss_btn = page.locator(".cdk-overlay-container button:visible").filter(
+                    has_text=re.compile(dismiss_re, re.IGNORECASE)
+                ).first
+                if await dismiss_btn.count() > 0:
+                    await dismiss_btn.click(timeout=2000)
+                    await asyncio.sleep(0.4)
+            except Exception:
+                pass
         tools_btn = page.get_by_label(re.compile(r"업로드 및 도구|Upload|Tools", re.IGNORECASE)).first
         await tools_btn.click(timeout=8000)
         await asyncio.sleep(0.6)
         async with page.expect_file_chooser(timeout=10000) as fc_info:
             upload_item = page.locator("span:visible, button:visible, [role=menuitem]:visible").filter(
-                has_text=re.compile(r"^\s*(파일|Upload files?)\s*$", re.IGNORECASE)
+                has_text=re.compile(r"^\s*(파일 업로드|파일|Upload files?)\s*$", re.IGNORECASE)
             ).first
             await upload_item.click(timeout=8000)
         fc = await fc_info.value
@@ -1469,6 +1540,16 @@ class GeminiWorker:
                 self._set_stage("open_image_tool")
                 for menu_attempt in range(3):
                     try:
+                        for dismiss_re in (r"^\s*(확인|Got it|닫기|나중에|No thanks)\s*$",):
+                            try:
+                                dismiss_btn = page.locator(".cdk-overlay-container button:visible").filter(
+                                    has_text=re.compile(dismiss_re, re.IGNORECASE)
+                                ).first
+                                if await dismiss_btn.count() > 0:
+                                    await dismiss_btn.click(timeout=2000)
+                                    await asyncio.sleep(0.4)
+                            except Exception:
+                                pass
                         tools_btn = page.get_by_label(re.compile(r"업로드 및 도구|Upload|Tools", re.IGNORECASE)).first
                         await tools_btn.click(timeout=10000)
                         await asyncio.sleep(0.6)
@@ -1666,6 +1747,7 @@ class GeminiWorker:
             "held": self.is_held(),
             "held_by": self.held_by,
             "held_until": self.held_until,
+            "leases": self.leases_snapshot(),
             "stage": self.stage,
             "stage_age_sec": round(time.time() - self.stage_at, 1) if self.stage_at else 0.0,
             **q,
@@ -1823,7 +1905,15 @@ class GeminiPool:
             results.append(await self.verify_account(w.port))
         return results
 
-    def hold_account(self, port: int, holder: str, ttl_sec: float) -> Dict[str, Any]:
+    def hold_account(
+        self,
+        port: int,
+        holder: str,
+        ttl_sec: float,
+        *,
+        exclusive: bool = True,
+        lease_url: str = "",
+    ) -> Dict[str, Any]:
         """외부 앱이 이 계정의 브라우저를 사용하는 동안 Gemini 작업 배정과 브라우저 강제 종료에서 제외한다."""
         worker = self.get_worker(port)
         if worker is None:
@@ -1831,12 +1921,19 @@ class GeminiPool:
         clean = (holder or "").strip()[:40]
         if not clean:
             raise ValueError("holder 값이 비어 있습니다.")
-        if worker.is_held() and worker.held_by != clean:
+        now = time.time()
+        worker.is_held(now)
+        other_leases = {h: info for h, info in worker.leases.items() if h != clean}
+        if other_leases:
+            if exclusive or any(info.get("exclusive") for info in other_leases.values()):
+                raise RuntimeError(f"계정 '{worker.name}'은 이미 '{worker.held_by}'가 점유 중입니다.")
+        elif worker.held_by and worker.held_by != clean:
             raise RuntimeError(f"계정 '{worker.name}'은 이미 '{worker.held_by}'가 점유 중입니다.")
         if worker.is_busy():
             raise RuntimeError(f"계정 '{worker.name}'이 현재 Gemini 작업 중이라 점유할 수 없습니다.")
-        worker.held_by = clean
-        worker.held_until = time.time() + max(30.0, min(float(ttl_sec), 24 * 3600.0))
+        until = now + max(30.0, min(float(ttl_sec), 24 * 3600.0))
+        worker.leases[clean] = {"until": until, "exclusive": bool(exclusive), "url": str(lease_url or "")}
+        worker._sync_hold_summary(now)
         worker._cancel_standby()
         self._push({"type": "accounts", "event": "held", "port": int(port), "workers": self.list_accounts()})
         return worker.brief()
@@ -1845,12 +1942,116 @@ class GeminiPool:
         worker = self.get_worker(port)
         if worker is None:
             raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
-        if holder and worker.held_by and worker.held_by != holder:
-            raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중이므로 '{holder}'가 해제할 수 없습니다.")
-        worker.held_by = ""
-        worker.held_until = 0.0
+        now = time.time()
+        worker.is_held(now)
+        if holder:
+            clean = holder.strip()[:40]
+            if worker.leases:
+                if clean not in worker.leases:
+                    if len(worker.leases) == 1 or any(info.get("exclusive") for info in worker.leases.values()):
+                        raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중이므로 '{clean}'가 해제할 수 없습니다.")
+                else:
+                    worker.leases.pop(clean, None)
+                    worker.held_by = ""
+                    worker.held_until = 0.0
+            elif worker.held_by and worker.held_by != clean:
+                raise RuntimeError(f"계정 '{worker.name}'은 '{worker.held_by}'가 점유 중이므로 '{clean}'가 해제할 수 없습니다.")
+            else:
+                worker.held_by = ""
+                worker.held_until = 0.0
+        else:
+            worker.leases.clear()
+            worker.held_by = ""
+            worker.held_until = 0.0
+        worker._sync_hold_summary(now)
         self._push({"type": "accounts", "event": "released", "port": int(port), "workers": self.list_accounts()})
         return worker.brief()
+
+    @staticmethod
+    def _ensure_cdp_tab_sync(port: int, target_url: str) -> Dict[str, bool]:
+        from urllib.parse import quote
+        target_host = (urlsplit(target_url).hostname or "").lower()
+        existing = False
+        try:
+            with _NO_PROXY_OPENER.open(f"http://127.0.0.1:{int(port)}/json", timeout=2.0) as resp:
+                tabs = json.loads(resp.read().decode("utf-8"))
+                if isinstance(tabs, list):
+                    for tab in tabs:
+                        if tab.get("type") != "page":
+                            continue
+                        thost = (urlsplit(tab.get("url") or "").hostname or "").lower()
+                        if target_host and (thost == target_host or thost.endswith("." + target_host) or target_host.endswith("." + thost)):
+                            existing = True
+                            break
+        except Exception as exc:
+            raise RuntimeError(f"포트 {port} CDP 탭 목록 조회 실패: {exc}") from exc
+        if existing:
+            return {"opened_tab": False, "reused_tab": True}
+        enc = quote(target_url, safe=":/?#[]@!$&'()*+,;=")
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/json/new?{enc}", method="PUT")
+            with _NO_PROXY_OPENER.open(req, timeout=3.0) as resp:
+                if resp.status not in (200, 201):
+                    raise RuntimeError(f"CDP 새 탭 응답 HTTP {resp.status}")
+        except Exception as exc:
+            raise RuntimeError(f"포트 {port} CDP 새 탭 열기 실패: {exc}") from exc
+        return {"opened_tab": True, "reused_tab": False}
+
+    async def lease_browser(
+        self,
+        port: int,
+        holder: str,
+        target_url: str = GEMINI_URL,
+        *,
+        ttl_sec: float = 6 * 3600.0,
+        visible: bool = True,
+        exclusive: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """단일 브라우저 실행권 API: 정규 포트(9337+) 하나로만 창을 열거나 기존 창에 탭을 추가하고 점유를 등록한다."""
+        worker = self.get_worker(port)
+        if worker is None:
+            raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        clean = (holder or "").strip()[:40]
+        if not clean:
+            raise ValueError("holder 값이 비어 있습니다.")
+        parsed = urlsplit((target_url or GEMINI_URL).strip())
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"허용되지 않는 target_url 스킴입니다: {parsed.scheme}")
+        clean_url = parsed.geturl()
+
+        policy = str(self.settings.get("lease_policy") or "shared_tabs")
+        is_excl = True if (policy == "exclusive" or exclusive is True) else False
+
+        # Validate hold eligibility BEFORE spawning/opening any tab
+        now = time.time()
+        worker.is_held(now)
+        other_leases = {h: info for h, info in worker.leases.items() if h != clean}
+        if other_leases and (is_excl or any(info.get("exclusive") for info in other_leases.values())):
+            raise RuntimeError(f"계정 '{worker.name}'은 이미 '{worker.held_by}'가 단독 점유 중입니다.")
+        if worker.is_busy():
+            raise RuntimeError(f"계정 '{worker.name}'이 현재 Gemini 작업 중이라 점유할 수 없습니다.")
+
+        was_alive = worker.is_alive()
+        if not was_alive:
+            await worker.ensure_running(visible=visible, start_url=clean_url)
+            tab_info = {"opened_tab": True, "reused_tab": False}
+        else:
+            tab_info = await asyncio.to_thread(self._ensure_cdp_tab_sync, worker.port, clean_url)
+        brief = self.hold_account(worker.port, clean, ttl_sec, exclusive=is_excl, lease_url=clean_url)
+        return {
+            "ok": True,
+            "port": worker.port,
+            "cdp_url": worker.cdp_url,
+            "name": worker.name,
+            "profile_dir": worker.profile_dir,
+            "policy": policy,
+            "exclusive": is_excl,
+            "reused_browser": was_alive,
+            "opened_tab": tab_info["opened_tab"],
+            "reused_tab": tab_info["reused_tab"],
+            "url": clean_url,
+            "leases": brief.get("leases", []),
+        }
 
     def clear_cooldown(self, port: int) -> Dict[str, Any]:
         worker = self.get_worker(port)
@@ -1860,10 +2061,19 @@ class GeminiPool:
         self._push({"type": "accounts", "event": "cooldown_cleared", "port": int(port), "workers": self.list_accounts()})
         return worker.brief()
 
-    async def close_account(self, port: int) -> Dict[str, Any]:
+    async def close_account(self, port: int, holder: Optional[str] = None) -> Dict[str, Any]:
         worker = self.get_worker(port)
         if worker is None:
             raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        if holder:
+            self.release_account(port, holder)
+            if worker.is_held():
+                # Keep the browser alive when another co-tenant lease is still active.
+                return {**worker.brief(), "kept_alive_for_other_leases": True}
+        else:
+            worker.leases.clear()
+            worker.held_by = ""
+            worker.held_until = 0.0
         await worker.close(force=True)
         self._push({"type": "accounts", "event": "closed", "port": int(port), "workers": self.list_accounts()})
         return worker.brief()

@@ -9,9 +9,12 @@ import json
 import os
 from pathlib import Path
 from typing import Any, Dict
+from amv_hub import get_service_config_dir
 
-CONFIG_DIR = os.path.join(str(Path.home()), ".amv_gn_bridge")
+CONFIG_DIR = get_service_config_dir("gemini", ".amv_gn_bridge")
 SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
+
+VALID_LEASE_POLICIES = ("shared_tabs", "exclusive", "legacy")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "mode": "hot",                   # "cold" (단발성 즉시 종료) | "hot" (웜 스탠바이 유지 + 탭 리사이클링)
@@ -22,6 +25,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "login_cooldown_sec": 900,       # 로그인 풀림 시 기본 쿨다운(초) — 기본 15분 (900초)
     "min_gap_sec": 10,               # 동일 계정 연속 요청 최소 간격(초)
     "max_active_browsers": 1,        # 동시 유지 브라우저 최대 개수 (16GB RAM 보호)
+    "lease_policy": "shared_tabs",   # "shared_tabs" (1창 멀티탭) | "exclusive" (1창 단독 점유) | "legacy" (분리 포트 회귀)
 }
 
 
@@ -36,6 +40,9 @@ def load_settings() -> Dict[str, Any]:
                 mode = str(loaded.get("mode", DEFAULT_SETTINGS["mode"])).lower().strip()
                 if mode in ("cold", "hot"):
                     settings["mode"] = mode
+                lp = str(loaded.get("lease_policy", DEFAULT_SETTINGS["lease_policy"])).lower().strip()
+                if lp in VALID_LEASE_POLICIES:
+                    settings["lease_policy"] = lp
                 for key, lo, hi in (
                     ("standby_timeout_sec", 10, 86400),
                     ("rate_limit_rpm", 1, 1000),
@@ -75,6 +82,12 @@ def save_settings(new_data: Dict[str, Any]) -> Dict[str, Any]:
     if "mode" in new_data:
         mode = str(new_data.get("mode", "hot")).lower().strip()
         current["mode"] = mode if mode in ("cold", "hot") else "hot"
+
+    if "lease_policy" in new_data:
+        lp = str(new_data.get("lease_policy", "shared_tabs")).lower().strip()
+        if lp not in VALID_LEASE_POLICIES:
+            raise ValueError(f"허용되지 않는 lease_policy 값입니다: {lp} ({', '.join(VALID_LEASE_POLICIES)})")
+        current["lease_policy"] = lp
 
     for key, lo, hi in (
         ("standby_timeout_sec", 10, 86400),

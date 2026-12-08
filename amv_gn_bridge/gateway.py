@@ -134,6 +134,15 @@ class AccountCreateRequest(BaseModel):
 class AccountHoldRequest(BaseModel):
     holder: str
     ttl_sec: float = 6 * 3600.0
+    exclusive: bool = True
+
+
+class AccountLeaseRequest(BaseModel):
+    holder: str
+    target_url: str = "https://gemini.google.com/app"
+    ttl_sec: float = 6 * 3600.0
+    visible: bool = True
+    exclusive: Optional[bool] = None
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -145,6 +154,7 @@ class SettingsUpdateRequest(BaseModel):
     login_cooldown_sec: Optional[int] = None
     min_gap_sec: Optional[int] = None
     max_active_browsers: Optional[int] = None
+    lease_policy: Optional[str] = None
 
 
 def _extract_prompt_from_messages(messages: List[ChatMessage]) -> Tuple_prompt_and_imgs:
@@ -332,7 +342,10 @@ async def api_get_settings():
 @app.post("/api/settings")
 async def api_update_settings(body: SettingsUpdateRequest):
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
-    return engine.update_settings(patch)
+    try:
+        return engine.update_settings(patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/update/check")
@@ -418,18 +431,41 @@ async def api_login_account(port: int):
 
 
 @app.post("/api/accounts/{port}/close")
-async def api_close_account(port: int):
+async def api_close_account(port: int, holder: Optional[str] = None):
     try:
-        res = await engine.close_account(port)
+        res = await engine.close_account(port, holder=holder)
         return {"ok": True, "account": res}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/accounts/{port}/lease")
+async def api_lease_account(port: int, body: AccountLeaseRequest):
+    try:
+        return await engine.lease_browser(
+            port,
+            body.holder,
+            body.target_url,
+            ttl_sec=body.ttl_sec,
+            visible=body.visible,
+            exclusive=body.exclusive,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        msg = str(exc)
+        code = 409 if ("점유" in msg or "작업 중" in msg) else 502
+        raise HTTPException(status_code=code, detail=msg)
 
 
 @app.post("/api/accounts/{port}/hold")
 async def api_hold_account(port: int, body: AccountHoldRequest):
     try:
-        return {"ok": True, "account": engine.hold_account(port, body.holder, body.ttl_sec)}
+        return {"ok": True, "account": engine.hold_account(port, body.holder, body.ttl_sec, exclusive=body.exclusive)}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:

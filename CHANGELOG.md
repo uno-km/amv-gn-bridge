@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed (2026-11-29, state files)
+- A failed read of `account_meta.json` / `account_state.json` was treated as an empty file and the next write erased every other account. Reads are retried; an unreadable file is never overwritten (`AMU_ERR_STATE_FILE`).
+- An unreadable `accounts.json` no longer resets the account list to defaults; startup stops with the error.
+- A failed live probe reports `unknown` instead of `required`.
+
 ### Security
 - Browser-origin guard: requests from foreign origins, cross-site browser requests and non-loopback `Host` headers are rejected (403). CORS is limited to the dashboard and browser extensions.
 - `reference_images`: local paths are accepted only from non-browser clients and only for image files; malformed data URIs return 400.
