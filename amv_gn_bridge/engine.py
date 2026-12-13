@@ -58,6 +58,18 @@ ACCOUNT_META_PATH = os.path.join(CONFIG_DIR, "account_meta.json")
 LEGACY_GEMINI_ACCOUNTS_PATH = os.environ.get("AMV_GN_IMPORT_ACCOUNTS", "")
 
 
+import logging
+try:  # shared usage/limit ledger (amv-usage-ledger)
+    from amv_ledger import hooks as ledger
+except ImportError:  # loud, not silent: the bridge still runs, but other agents will not see its limits
+    logging.getLogger("amv_ledger").error("AMU_ERR_LEDGER_MISSING: amv-usage-ledger is not installed; limits are not recorded")
+    ledger = None
+try:  # shared "eye": a failed screen is read by the Claude API, only the verdict is logged
+    from amv_media_common import eye as _eye
+except ImportError:
+    _eye = None
+
+
 class GeminiLoginRequired(RuntimeError):
     """The account profile is not signed in to Google Gemini."""
 
@@ -640,6 +652,9 @@ class GeminiWorker:
 
     def is_cooling_down(self, now: Optional[float] = None) -> bool:
         t = time.time() if now is None else now
+        shared = ledger.sync_cooldown(self, "gemini", t) if ledger else None
+        if shared is not None:
+            return shared
         if self.cooldown_until > t:
             return True
         # 쿨다운이 만료되었으면 상태를 자동 복귀
@@ -661,6 +676,8 @@ class GeminiWorker:
         until_str = datetime.fromtimestamp(self.cooldown_until).strftime("%H:%M:%S")
         print(f"[!] [{self.name}] 한도 도달 -> {format_hms(wait)} 쿨다운 시작 (복귀 예정 {until_str})")
         event_bus.publish({"type": "accounts", "event": "quota_hit", "port": self.port, "worker": self.name})
+        if ledger:
+            ledger.limit("gemini", self.port, str(reason), reset_at=self.cooldown_until)
 
     def mark_login_required(self, reason: str = "Google 로그인 필요") -> None:
         now = time.time()
@@ -705,6 +722,11 @@ class GeminiWorker:
     def _set_login_state(self, state: str):
         self.login_state = state
         _write_login_state(self.port, state)
+        if ledger:
+            if state == "ok":
+                ledger.logged_in("gemini", self.port)
+            elif state == "required":
+                ledger.login_required("gemini", self.port)
 
     def _persist_meta(
         self,
@@ -1474,6 +1496,7 @@ class GeminiWorker:
         await self._force_reset_after_hang()
         raise GeminiWorkerHang(f"[{self.name}] {label} 작업이 상한 {budget_sec:.0f}초를 넘어 중단했습니다 (브라우저 재시작).")
 
+    @(ledger.tracked("gemini", GeminiQuotaError) if ledger else (lambda fn: fn))
     async def generate_image(
         self,
         prompt: str,
@@ -2057,6 +2080,8 @@ class GeminiPool:
         worker = self.get_worker(port)
         if worker is None:
             raise KeyError(f"포트 {port} 계정을 찾을 수 없습니다.")
+        if ledger:
+            ledger.clear("gemini", port)
         worker.clear_cooldown(auto_expired=False)
         self._push({"type": "accounts", "event": "cooldown_cleared", "port": int(port), "workers": self.list_accounts()})
         return worker.brief()
@@ -2226,6 +2251,9 @@ class GeminiPool:
                 w_t0 = time.time()
                 try:
                     await self._enforce_max_active_browsers(worker.port)
+                    held = ledger.take("gemini", worker.port) if ledger else None
+                    if held:
+                        raise GeminiQuotaError(f"ledger: {held.reason}")
                     res = await worker.generate_image(
                         prompt,
                         file_paths=file_paths,
@@ -2249,6 +2277,8 @@ class GeminiPool:
                         ip_addr=ip_addr,
                         full_response=f"[Generated {len(res.get('images', []))} image(s), {total_bytes} bytes]",
                     )
+                    if ledger:
+                        ledger.success("gemini", worker.port)
                     self._push({"type": "task_done", "worker": worker.name, "port": worker.port, "ok": True})
                     return res
                 except GeminiPolicyRefusalError:
@@ -2287,6 +2317,10 @@ class GeminiPool:
                 except Exception as exc:
                     errors.append(f"[{worker.name}] {type(exc).__name__}: {exc}")
                     generic_failures += 1
+                    if _eye and getattr(worker, "page", None) is not None:
+                        await _eye.diagnose_async(worker.page, f"gemini:{worker.port}")
+                    if ledger:
+                        ledger.problem("gemini", worker.port, f"{type(exc).__name__}: {exc}", retry_in=300)
                     self._rr_cursor += 1
                     telemetry_db.record_query(
                         prompt=prompt,
@@ -2303,6 +2337,8 @@ class GeminiPool:
                     )
                 finally:
                     worker._pending_count = max(0, worker._pending_count - 1)
+                    if ledger:
+                        ledger.give("gemini", worker.port)
                 worker = await self._acquire_next_worker(tried_ports)
 
             # 모든 후보 실패
