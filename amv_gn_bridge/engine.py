@@ -1552,6 +1552,8 @@ class GeminiWorker:
             self.last_text = ""
             self._set_stage("min_gap")
             await self._respect_min_gap()
+            page = None
+            submitted = False
             try:
                 self._set_stage("prepare_page")
                 page = await self._prepare_page(reset_chat=reset_chat)
@@ -1620,6 +1622,7 @@ class GeminiWorker:
                 await page.keyboard.insert_text(prompt)
                 await asyncio.sleep(0.4)
                 await page.keyboard.press("Enter")
+                submitted = True
 
                 self._set_stage("wait_result")
                 start = time.time()
@@ -1741,6 +1744,9 @@ class GeminiWorker:
                     self._needs_tab_recycle = True
                 raise
             finally:
+                # the chat this call started (also a refused or timed-out one), so it can be deleted later
+                if ledger and reset_chat and submitted:
+                    await asyncio.to_thread(ledger.made, "gemini", self.port, page.url or "")
                 self._set_stage("finalize")
                 if self.mode == "cold":
                     await self._teardown_browser()
@@ -2251,7 +2257,7 @@ class GeminiPool:
                 w_t0 = time.time()
                 try:
                     await self._enforce_max_active_browsers(worker.port)
-                    held = ledger.take("gemini", worker.port) if ledger else None
+                    held = await asyncio.to_thread(ledger.take, "gemini", worker.port) if ledger else None
                     if held:
                         raise GeminiQuotaError(f"ledger: {held.reason}")
                     res = await worker.generate_image(
@@ -2278,7 +2284,7 @@ class GeminiPool:
                         full_response=f"[Generated {len(res.get('images', []))} image(s), {total_bytes} bytes]",
                     )
                     if ledger:
-                        ledger.success("gemini", worker.port)
+                        await asyncio.to_thread(ledger.success, "gemini", worker.port)
                     self._push({"type": "task_done", "worker": worker.name, "port": worker.port, "ok": True})
                     return res
                 except GeminiPolicyRefusalError:
@@ -2320,7 +2326,9 @@ class GeminiPool:
                     if _eye and getattr(worker, "page", None) is not None:
                         await _eye.diagnose_async(worker.page, f"gemini:{worker.port}")
                     if ledger:
-                        ledger.problem("gemini", worker.port, f"{type(exc).__name__}: {exc}", retry_in=300)
+                        await asyncio.to_thread(
+                            ledger.problem, "gemini", worker.port, f"{type(exc).__name__}: {exc}", retry_in=300
+                        )
                     self._rr_cursor += 1
                     telemetry_db.record_query(
                         prompt=prompt,
@@ -2338,7 +2346,7 @@ class GeminiPool:
                 finally:
                     worker._pending_count = max(0, worker._pending_count - 1)
                     if ledger:
-                        ledger.give("gemini", worker.port)
+                        await asyncio.to_thread(ledger.give, "gemini", worker.port)
                 worker = await self._acquire_next_worker(tried_ports)
 
             # 모든 후보 실패
